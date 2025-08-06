@@ -7,30 +7,34 @@ import os
 # Initialize BigQuery client
 client = bigquery.Client()
 
-def get_current_conditions():
+def get_default_conditions():
     """
-    Get current surf conditions from latest buoy data
-    In production, this would call NOAA/buoy APIs
-    For now, we'll use sample data
+    Get default/fallback surf conditions when no input data is provided
+    These should only be used as fallbacks, not as primary data
     """
     return {
-        'pt_reyes_height': 4.5,
-        'pt_reyes_period': 12,
-        'pt_reyes_direction': 290,
-        'sf_bar_height': 3.8,
-        'sf_bar_period': 11,
-        'sf_bar_direction': 275,
-        'wind_category': 'offshore',
-        'size_category': 'head_high',
-        'tide_category': 'mid_ebb'
+        'sf_bar_height': 0,
+        'sf_bar_period': 0,
+        'sf_bar_direction': 0,
+        'wind_category': 'variable',
+        'size_category': 'knee',
+        'tide_category': 'mid'
     }
 
 def prepare_model_features(conditions, target_datetime=None):
     """
     Prepare features for model prediction
+    Handles missing Pt Reyes data gracefully when buoy is offline
     """
     if target_datetime is None:
         target_datetime = datetime.now()
+    
+    # Check if Pt Reyes data is available
+    has_pt_reyes = bool(conditions.get('pt_reyes_height') and 
+                       conditions.get('pt_reyes_period'))
+    
+    if not has_pt_reyes:
+        logging.info("Pt Reyes buoy data unavailable - using SF Bar data only")
     
     # Map categorical values to numeric for model
     wind_quality_map = {
@@ -62,14 +66,14 @@ def prepare_model_features(conditions, target_datetime=None):
         'Wind_Quality_Score': wind_quality_map.get(conditions['wind_category'], 0),
         'Tide_Height': tide_height,
         'Tide_Direction': tide_direction,
-        'Pt_Reyes_Height': conditions.get('pt_reyes_height', 0),
-        'Pt_Reyes_Period': conditions.get('pt_reyes_period', 0),
-        'SF_Bar_Height': conditions.get('sf_bar_height', 0),
-        'SF_Bar_Period': conditions.get('sf_bar_period', 0),
-        'Pt_Reyes_Wave_Energy': (conditions.get('pt_reyes_height', 0) or 0) * (conditions.get('pt_reyes_period', 0) or 0),
-        'SF_Bar_Wave_Energy': (conditions.get('sf_bar_height', 0) or 0) * (conditions.get('sf_bar_period', 0) or 0),
+        'Pt_Reyes_Height': float(conditions.get('pt_reyes_height', 0) or 0),
+        'Pt_Reyes_Period': float(conditions.get('pt_reyes_period', 0) or 0),
+        'SF_Bar_Height': float(conditions.get('sf_bar_height', 0) or 0),
+        'SF_Bar_Period': float(conditions.get('sf_bar_period', 0) or 0),
+        'Pt_Reyes_Wave_Energy': (float(conditions.get('pt_reyes_height', 0) or 0)) * (float(conditions.get('pt_reyes_period', 0) or 0)),
+        'SF_Bar_Wave_Energy': (float(conditions.get('sf_bar_height', 0) or 0)) * (float(conditions.get('sf_bar_period', 0) or 0)),
         'Hour_of_Day': target_datetime.hour,
-        'Has_Pt_Reyes_Data': 1 if conditions.get('pt_reyes_height') else 0,
+        'Has_Pt_Reyes_Data': 1 if has_pt_reyes else 0,
         'Has_SF_Bar_Data': 1 if conditions.get('sf_bar_height') else 0
     }
     
@@ -126,19 +130,33 @@ def predict_surf_quality(features):
             }
     
     except Exception as e:
-        logging.error(f"Prediction error: {e}")
-        # Fallback to simple rule-based prediction
+        logging.error(f"BigQuery ML prediction error: {e}")
+        logging.info("Using fallback rule-based prediction")
+        
+        # Fallback to simple rule-based prediction that works without Pt Reyes
         score = 0
         if features['Wind_Quality_Score'] >= 4: score += 2
         if features['Size_Numeric'] >= 4: score += 2
-        if features['Pt_Reyes_Wave_Energy'] > 40: score += 1
+        
+        # Only use Pt Reyes energy if data is available
+        if features['Has_Pt_Reyes_Data'] and features['Pt_Reyes_Wave_Energy'] > 40:
+            score += 1
+        # Otherwise, give SF Bar more weight
+        elif features['SF_Bar_Wave_Energy'] > 30:
+            score += 1
+        
+        # Adjust confidence based on data availability
+        base_confidence = 0.6
+        if not features['Has_Pt_Reyes_Data']:
+            base_confidence = 0.5  # Lower confidence without Pt Reyes
         
         prediction = 1 if score >= 3 else 0
         return {
             'prediction': prediction,
-            'confidence': 0.6,
+            'confidence': base_confidence,
             'recommendation': 'GO SURF!' if prediction == 1 else 'Maybe skip this session',
-            'fallback': True
+            'fallback': True,
+            'partial_data': not features['Has_Pt_Reyes_Data']
         }
 
 def surf_predictor(request):
@@ -155,12 +173,45 @@ def surf_predictor(request):
         else:
             request_json = {}
         
-        # Get current conditions (from request or defaults)
-        conditions = get_current_conditions()
+        # Get conditions from request data
+        conditions = {}
         
-        # Override with any provided conditions
+        # Check multiple possible input formats
         if 'conditions' in request_json:
+            # Nested format: {"conditions": {"sf_bar_height": 3.1, ...}}
             conditions.update(request_json['conditions'])
+        elif request_json:
+            # Direct format: {"sf_bar_height": 3.1, "wind_category": "light", ...}
+            # Filter out non-condition keys like 'target_datetime'
+            condition_keys = {
+                'sf_bar_height', 'sf_bar_period', 'sf_bar_direction',
+                'pt_reyes_height', 'pt_reyes_period', 'pt_reyes_direction', 
+                'wind_category', 'size_category', 'tide_category'
+            }
+            for key, value in request_json.items():
+                if key in condition_keys:
+                    conditions[key] = value
+        
+        # Only use defaults for missing required fields (Pt Reyes fields are optional)
+        defaults = get_default_conditions()
+        required_fields = ['sf_bar_height', 'sf_bar_period', 'sf_bar_direction', 'wind_category', 'size_category', 'tide_category']
+        for key in required_fields:
+            if key not in conditions:
+                conditions[key] = defaults[key]
+        
+        # Log data availability
+        has_pt_reyes = any(key in conditions for key in ['pt_reyes_height', 'pt_reyes_period', 'pt_reyes_direction'])
+        if not has_pt_reyes:
+            logging.info("No Pt Reyes buoy data provided - prediction will use SF Bar data only")
+        
+        # Convert string numbers to floats where needed
+        numeric_fields = ['sf_bar_height', 'sf_bar_period', 'sf_bar_direction', 'pt_reyes_height', 'pt_reyes_period', 'pt_reyes_direction']
+        for field in numeric_fields:
+            if field in conditions and isinstance(conditions[field], str):
+                try:
+                    conditions[field] = float(conditions[field])
+                except (ValueError, TypeError):
+                    conditions[field] = 0
         
         # Prepare features for model
         target_time = datetime.now()
@@ -175,6 +226,10 @@ def surf_predictor(request):
         # Get prediction
         prediction_result = predict_surf_quality(features)
         
+        # Log prediction details
+        has_pt_reyes = bool(conditions.get('pt_reyes_height'))
+        logging.info(f"Prediction made with Pt Reyes data: {has_pt_reyes}, Confidence: {prediction_result['confidence']:.3f}")
+        
         # Build response
         response = {
             'timestamp': datetime.now().isoformat(),
@@ -185,6 +240,11 @@ def surf_predictor(request):
                 'should_go': prediction_result['prediction'] == 1,
                 'confidence_level': 'High' if prediction_result['confidence'] > 0.7 else 'Medium' if prediction_result['confidence'] > 0.6 else 'Low',
                 'recommendation': prediction_result['recommendation']
+            },
+            'data_sources': {
+                'pt_reyes_available': has_pt_reyes,
+                'sf_bar_available': bool(conditions.get('sf_bar_height')),
+                'prediction_mode': 'ml' if not prediction_result.get('fallback') else 'fallback'
             }
         }
         
